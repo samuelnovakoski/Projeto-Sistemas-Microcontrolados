@@ -1,3 +1,4 @@
+Codigo pra placa do Chassi:
 #include <msp430.h>
 
 volatile unsigned char rx_x = 128;
@@ -5,14 +6,6 @@ volatile unsigned char rx_y = 128;
 volatile unsigned char rx_on = 0;
 volatile unsigned char timeout = 0;
 volatile unsigned char tick_20ms = 0;
-
-// ===== ADICAO DO DIAGNOSTICO =====
-volatile unsigned char bytes_timeout = 255;  // ticks desde o ultimo byte recebido (qualquer byte)
-volatile unsigned int pacotes_ok = 0;        // pacotes com checksum correto
-volatile unsigned int pacotes_erro = 0;      // pacotes com checksum errado
-volatile unsigned int erros_uart = 0;        // erros de hardware da UART (framing e overrun)
-unsigned char cont_led = 0;
-// =================================
 
 int buf_acel[8];
 int buf_dir[8];
@@ -28,7 +21,6 @@ void ini_t1PWM(void);
 void ini_UART(void);
 void motor_dir(int vel);
 void motor_esq(int vel);
-void diagnostico(void);
 
 int main(void)
 {
@@ -46,8 +38,6 @@ int main(void)
 
     if(tick_20ms){
       tick_20ms = 0;
-
-      diagnostico();
 
       if(rx_on == 0 || timeout > 15){
         for(idx = 0; idx < 8; idx++){
@@ -99,35 +89,9 @@ int main(void)
   }
 }
 
-// ===== ADICAO DO DIAGNOSTICO: funcao que comanda o LED =====
-void diagnostico(void){
-  cont_led++;
-
-  if(bytes_timeout > 15){
-    // Nenhum byte ha 300 ms: nada chega ao P1.1
-    P1OUT &= ~BIT0;
-  } else if(timeout > 15){
-    // Chegam bytes, mas nenhum pacote valido ha 300 ms: pisca rapido (100 ms)
-    if(cont_led >= 5){
-      cont_led = 0;
-      P1OUT ^= BIT0;
-    }
-  } else if(rx_on == 0){
-    // Pacotes validos, mas joystick desligado (botao): pisca lento (500 ms)
-    if(cont_led >= 25){
-      cont_led = 0;
-      P1OUT ^= BIT0;
-    }
-  } else {
-    // Pacotes validos e joystick ligado: aceso fixo
-    P1OUT |= BIT0;
-  }
-}
-// ==========================================================
-
 void ini_p1_p2(void){
-  P1DIR |= BIT0 + BIT4 + BIT5 + BIT6 + BIT7;      // BIT0: LED de diagnostico
-  P1OUT &= ~(BIT0 + BIT4 + BIT5 + BIT6 + BIT7);
+  P1DIR |= BIT4 + BIT5 + BIT6 + BIT7;
+  P1OUT &= ~(BIT4 + BIT5 + BIT6 + BIT7);
 
   P2DIR |= BIT1 + BIT4;
   P2SEL |= BIT1 + BIT4;
@@ -165,18 +129,7 @@ __interrupt void RTI_UART_RX(void){
 
   static unsigned char estado = 0;
   static unsigned char x, y, st;
-  unsigned char b;
-
-  // ===== ADICAO DO DIAGNOSTICO: le o status ANTES do buffer =====
-  // Ler UCA0RXBUF limpa as flags de erro, entao UCA0STAT vem primeiro.
-  // UCFE (framing) aparece quando o baud rate nao bate com o do transmissor.
-  if(UCA0STAT & (UCFE + UCOE)){
-    erros_uart++;
-  }
-  bytes_timeout = 0;
-  // ==============================================================
-
-  b = UCA0RXBUF;
+  unsigned char b = UCA0RXBUF;
 
   switch(estado){
     case 0:
@@ -206,9 +159,6 @@ __interrupt void RTI_UART_RX(void){
         rx_y = y;
         rx_on = st;
         timeout = 0;
-        pacotes_ok++;           // ADICAO DO DIAGNOSTICO
-      } else {
-        pacotes_erro++;         // ADICAO DO DIAGNOSTICO
       }
       estado = 0;
       break;
@@ -220,9 +170,6 @@ __interrupt void RTI_T0(void){
   tick_20ms = 1;
   if(timeout < 255){
     timeout++;
-  }
-  if(bytes_timeout < 255){      // ADICAO DO DIAGNOSTICO
-    bytes_timeout++;
   }
   __bic_SR_register_on_exit(LPM0_bits);
 }
