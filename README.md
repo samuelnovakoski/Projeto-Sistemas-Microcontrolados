@@ -8,14 +8,12 @@ O sistema utiliza dois kits de microcontroladores MSP430, comunicação Bluetoot
 
 ## Repositório
 
-Este repositório será utilizado para armazenar os códigos-fonte, documentações e demais arquivos relacionados ao desenvolvimento do projeto.
-
-Estrutura sugerida (ajuste os nomes conforme as pastas reais):
+Este repositório armazena os códigos-fonte, a documentação e os demais arquivos relacionados ao desenvolvimento do projeto.
 
 ```
-/chassi/main.c      -> código gravado no kit do chassi
-/joystick/main.c    -> código gravado no kit do joystick
-README.md           -> este documento
+/chassi/main.c      código gravado no kit do chassi (receptor)
+/joystick/main.c    código gravado no kit do joystick (transmissor)
+README.md           documentação técnica do projeto
 ```
 
 ## Equipe
@@ -26,90 +24,110 @@ README.md           -> este documento
 
 ## Sumário
 
-1. [Visão geral](#1-visão-geral)
-2. [Requisitos do projeto × implementação](#2-requisitos-do-projeto--implementação)
-3. [Código do chassi](#3-código-do-chassi)
-4. [Código do joystick](#4-código-do-joystick)
-5. [Como a comunicação funciona](#5-como-a-comunicação-funciona)
-6. [Conexões e pinagem](#6-conexões-e-pinagem)
-7. [Testes e troubleshooting](#7-testes-e-troubleshooting)
-8. [Pontos de atenção](#8-pontos-de-atenção)
+1. [Introdução e escopo](#1-introdução-e-escopo)
+2. [Arquitetura do sistema](#2-arquitetura-do-sistema)
+3. [Rastreabilidade dos requisitos](#3-rastreabilidade-dos-requisitos)
+4. [Implementação do chassi](#4-implementação-do-chassi)
+5. [Implementação do joystick](#5-implementação-do-joystick)
+6. [Protocolo de comunicação](#6-protocolo-de-comunicação)
+7. [Configuração dos módulos Bluetooth](#7-configuração-dos-módulos-bluetooth)
+8. [Interligação física](#8-interligação-física)
+9. [Verificação e validação](#9-verificação-e-validação)
+10. [Limitações e possíveis melhorias](#10-limitações-e-possíveis-melhorias)
+11. [Referências](#11-referências)
 
 ---
 
-## 1. Visão geral
+## 1. Introdução e escopo
 
-São **dois programas independentes**, gravados em **duas placas MSP430G2553 (LaunchPad)** diferentes. Eles não compartilham variáveis nem funções: o único elo entre eles é o fio serial (Bluetooth), por onde passam bytes.
+O objetivo do projeto é controlar um veículo de quatro rodas por meio de um joystick, sem fio. O sistema é dividido em dois subsistemas independentes, cada um implementado em um microcontrolador MSP430G2553 (plataforma LaunchPad):
 
-```
-        KIT DO JOYSTICK                                        KIT DO CHASSI
-┌────────────────────────────┐                      ┌────────────────────────────┐
-│ Joystick (X, Y) -> ADC10   │                      │ UART RX (interrupção)      │
-│ Botão (liga/desliga)       │                      │   -> máquina de estados    │
-│ Monta o pacote de 5 bytes  │                      │ Média móvel (aceleração    │
-│ UART TX                    │                      │   e direção)               │
-└────────────┬───────────────┘                      │ Mistura esquerda/direita   │
-             │ P1.2 (TX)                            │ PWM (Timer1_A) -> L298N    │
-         [HC-05 master] ~~~~ Bluetooth ~~~~ [HC-05 slave]                       │
-                                                    └─────────────▲──────────────┘
-                                                                  │ P1.1 (RX)
-```
+- **Joystick (transmissor):** digitaliza os dois eixos analógicos com o conversor A/D (ADC10), lê o botão liga/desliga, monta um pacote de dados e o transmite por UART a um módulo Bluetooth.
+- **Chassi (receptor):** recebe o pacote por outro módulo Bluetooth, valida-o, suaviza os comandos de aceleração e de direção por média móvel e gera os sinais PWM que acionam os motores por meio de pontes H.
 
-Fluxo resumido:
+Os dois subsistemas **não compartilham memória, variáveis nem funções**. O único elo entre eles é o enlace serial sem fio, por onde trafegam bytes segundo um protocolo definido na [seção 6](#6-protocolo-de-comunicação).
 
-1. O joystick lê os dois eixos (ADC10) e o botão, e a cada ~20 ms envia um **pacote de 5 bytes**.
-2. O Bluetooth transporta os bytes sem alterá-los (os dois HC-05 se comportam como um "fio sem fio").
-3. O chassi monta o pacote byte a byte, confere o checksum, suaviza aceleração e direção com média móvel e gera os PWMs dos motores.
-4. Se o chassi ficar ~300 ms sem receber um pacote válido, ele para sozinho.
+**Premissas comuns aos dois kits:**
 
-**Configuração de clock (os dois kits):** DCO calibrado em **1 MHz**, com MCLK = SMCLK = 1 MHz. Todos os cálculos de timers, ADC e UART deste documento partem desse valor.
+| Parâmetro | Valor |
+|---|---|
+| Microcontrolador | MSP430G2553 |
+| Clock | DCO calibrado em 1 MHz (MCLK = SMCLK = 1 MHz) |
+| UART | 9600 baud, 8 bits de dados, sem paridade, 1 stop bit (8N1) |
+| Módulo Bluetooth | HC-05 (um por kit) |
 
 ---
 
-## 2. Requisitos do projeto × implementação
+## 2. Arquitetura do sistema
 
-Esta tabela mostra de onde vem cada parte do código. A ideia é deixar claro que **nenhuma função foi criada sem um motivo ligado aos requisitos**.
+```
+        KIT DO JOYSTICK                                       KIT DO CHASSI
+┌─────────────────────────────┐                     ┌─────────────────────────────┐
+│ Joystick (X, Y) -> ADC10    │                     │ UART RX (interrupção)       │
+│ Botão liga/desliga          │                     │   -> máquina de estados     │
+│ Montagem do pacote (5 bytes)│                     │ Média móvel (aceleração e   │
+│ UART TX                     │                     │   direção)                  │
+└──────────────┬──────────────┘                     │ Mistura diferencial         │
+               │ P1.2 (TXD)                         │ PWM (Timer1_A) -> L298N     │
+         [HC-05 master] ~~~~~~ Bluetooth ~~~~~~ [HC-05 slave]                    │
+                                                    └──────────────▲──────────────┘
+                                                                   │ P1.1 (RXD)
+```
 
-### Requisitos da atividade
+**Fluxo de dados:**
 
-| Requisito | Pontos | Onde está no código |
+1. O joystick amostra os eixos X e Y e o botão, e transmite, aproximadamente a cada 20 ms, um pacote de 5 bytes.
+2. O par de módulos Bluetooth atua como um enlace serial transparente: os bytes entregues ao módulo transmissor são reproduzidos, sem alteração, na saída do módulo receptor.
+3. O chassi reconstrói o pacote byte a byte por meio de uma máquina de estados e valida a integridade por checksum.
+4. A cada 20 ms, o chassi aplica zona morta e média móvel aos comandos, combina aceleração e direção em velocidades individuais por lado e atualiza os ciclos de trabalho dos PWMs.
+5. Na ausência de pacotes válidos por um intervalo da ordem de 300 ms, o chassi interrompe os motores (*failsafe*).
+
+---
+
+## 3. Rastreabilidade dos requisitos
+
+Esta seção associa cada requisito da atividade ao trecho de código que o atende, com o objetivo de demonstrar que não há funcionalidades sem justificativa no escopo do projeto.
+
+### 3.1 Requisitos × implementação
+
+| Requisito | Pontuação | Implementação |
 |---|---|---|
-| Leitura dos sinais analógicos do joystick usando o ADC10 | 1,5 | Joystick: `ini_adc10`, `ini_t0`, `RTI_ADC10` |
-| Protocolo para envio dos dados ao chassi via UART–Bluetooth | 1,0 | Joystick: `envia_pacote`, `envia_char`. Chassi: `RTI_UART_RX` |
-| Push-button para ligar/desligar joystick e veículo | 0,5 | Joystick: `ler_botao` (envia `st`). Chassi: `rx_on` |
+| Leitura dos sinais analógicos do joystick com o ADC10 | 1,5 | Joystick: `ini_adc10`, `ini_t0`, `RTI_ADC10` |
+| Protocolo de envio de dados ao chassi por UART–Bluetooth | 1,0 | Joystick: `envia_pacote`, `envia_char`. Chassi: `RTI_UART_RX` |
+| Push-button para ligar/desligar joystick e veículo | 0,5 | Joystick: `ler_botao` (campo `st` do pacote). Chassi: `rx_on` |
 | Geração de PWM para os motores (pontes H) | 1,0 | Chassi: `ini_t1PWM`, `motor_esq`, `motor_dir` |
-| Leitura dos comandos recebidos da UART/Bluetooth | parte de 2,0 | Chassi: `ini_UART`, `RTI_UART_RX` |
+| Leitura dos comandos recebidos pela UART/Bluetooth | parte de 2,0 | Chassi: `ini_UART`, `RTI_UART_RX` |
 | Aceleração suave (média móvel), proporcional ao deslocamento | 1,0 | Chassi: `main` (`buf_acel`, `soma_acel`) |
 | Direção suave (média móvel), proporcional ao deslocamento | 1,0 | Chassi: `main` (`buf_dir`, `soma_dir`) |
-| Configuração das UARTs dos dois kits com um par de módulos Bluetooth | 1,5 | `ini_UART` nos dois kits + configuração AT dos HC-05 |
-| Integração / funcionamento do sistema | 2,5 | Protocolo comum, mesmo baud rate, pinagem da seção 6 |
+| Configuração das UARTs dos dois kits com um par de módulos Bluetooth | 1,5 | `ini_UART` nos dois kits e configuração AT dos HC-05 |
+| Integração e funcionamento do sistema | 2,5 | Protocolo comum, baud rate comum, interligação da seção 8 |
 
-### Classificação de cada elemento do código
+### 3.2 Classificação dos elementos de código
 
-Alguns itens não aparecem literalmente no enunciado, mas existem para que um requisito funcione ou para segurança. Eles estão marcados abaixo.
+Alguns elementos não constam literalmente no enunciado, mas são necessários para que um requisito seja cumprido de forma confiável ou para garantir segurança operacional. A tabela a seguir os classifica.
 
-| Elemento | Tipo | Justificativa |
+| Elemento | Classe | Justificativa |
 |---|---|---|
-| `ini_ucon` | Suporte | Define o clock que alimenta timers, ADC e UART |
-| `ini_t0` (chassi) | Suporte ao requisito de média móvel | A média só é previsível se atualizada em intervalo fixo |
-| `ini_t1PWM`, `motor_esq`, `motor_dir` | **Requisito direto** | PWM e direção para as pontes H |
-| `ini_UART`, `RTI_UART_RX` | **Requisito direto** | Receber e interpretar os comandos |
-| Média móvel de aceleração e de direção | **Requisito direto** | Pedido explicitamente no enunciado |
-| Mistura diferencial (`acel ± dir`) | Necessário | É como duas grandezas (aceleração e direção) viram dois motores |
-| Zona morta | Suporte ao requisito | Sem ela, o ruído do potenciômetro faz o carro andar sozinho |
-| Cabeçalho `0xAA` e checksum | Suporte ao requisito de protocolo | Sincronização e detecção de pacote corrompido |
-| Failsafe (timeout de ~300 ms) | Segurança | Se o Bluetooth cair, o carro não pode continuar andando |
-| LPM0 (CPU dormindo entre ticks) | Otimização opcional | Reduz consumo; pode ser removido sem afetar a função |
-| Calibração do centro (joystick) | Suporte ao requisito de ADC | Cada potenciômetro tem um centro um pouco diferente |
-| `ler_botao` com debounce | **Requisito direto** | Botão mecânico gera ruído ao ser apertado |
+| `ini_ucon` | Suporte | Define o clock dos timers, do ADC e da UART |
+| `ini_t0` (chassi) | Suporte ao requisito de média móvel | A média móvel exige atualização em intervalo fixo |
+| `ini_t1PWM`, `motor_esq`, `motor_dir` | Requisito direto | PWM e sentido de rotação para as pontes H |
+| `ini_UART`, `RTI_UART_RX` | Requisito direto | Recepção e interpretação dos comandos |
+| Média móvel (aceleração e direção) | Requisito direto | Exigida explicitamente no enunciado |
+| Mistura diferencial (`acel ± dir`) | Necessário | Converte duas grandezas de comando em duas velocidades de motor |
+| Zona morta | Suporte | Evita movimento espúrio causado pela instabilidade do ponto central do potenciômetro |
+| Cabeçalho `0xAA` e checksum | Suporte ao requisito de protocolo | Sincronização e detecção de corrupção |
+| *Failsafe* (timeout) | Segurança | Impede que o veículo permaneça em movimento após perda do enlace |
+| LPM0 | Otimização opcional | Reduz o consumo sem alterar a funcionalidade |
+| Calibração do centro | Suporte ao requisito de ADC | Compensa a dispersão do ponto central de cada potenciômetro |
+| `ler_botao` com debounce | Requisito direto | Filtra o ruído de contato do botão mecânico |
 
 ---
 
-## 3. Código do chassi
+## 4. Implementação do chassi
 
-Kit que **recebe** o pacote, suaviza os comandos e aciona os motores.
+O kit do chassi executa quatro tarefas: receber e validar pacotes, manter uma base de tempo fixa de 20 ms, suavizar os comandos por média móvel e acionar os motores. Utiliza o Timer0_A (base de tempo), o Timer1_A (PWM) e a USCI_A0 (UART).
 
-### 3.1 Variáveis globais e protótipos
+### 4.1 Variáveis globais
 
 ```c
 volatile unsigned char rx_x = 128;
@@ -125,22 +143,22 @@ int soma_dir = 0;
 unsigned char idx = 0;
 ```
 
-| Variável | Função |
-|---|---|
-| `rx_x` | Direção recebida (0 a 255, centro = 128) |
-| `rx_y` | Aceleração recebida (0 a 255, centro = 128) |
-| `rx_on` | 1 = ligado, 0 = desligado (vem do botão do joystick) |
-| `timeout` | Conta ticks de 20 ms desde o último pacote **válido** |
-| `tick_20ms` | Flag: "passaram 20 ms" |
-| `buf_acel[8]`, `buf_dir[8]` | Últimas 8 amostras de cada sinal (vetor circular) |
-| `soma_acel`, `soma_dir` | Soma das 8 amostras (evita somar o vetor inteiro a cada tick) |
-| `idx` | Posição atual do vetor circular |
+| Variável | Descrição | Escrita em | Leitura em |
+|---|---|---|---|
+| `rx_x` | Direção recebida (0 a 255, centro em 128) | `RTI_UART_RX` | `main` |
+| `rx_y` | Aceleração recebida (0 a 255, centro em 128) | `RTI_UART_RX` | `main` |
+| `rx_on` | Estado liga/desliga (1 = ligado) | `RTI_UART_RX` | `main` |
+| `timeout` | Ticks de 20 ms desde o último pacote válido | `RTI_T0` (incrementa) e `RTI_UART_RX` (zera) | `main` |
+| `tick_20ms` | Sinalização de que decorreram 20 ms | `RTI_T0` | `main` |
+| `buf_acel`, `buf_dir` | Últimas 8 amostras de cada comando (vetor circular) | `main` | `main` |
+| `soma_acel`, `soma_dir` | Soma corrente das 8 amostras | `main` | `main` |
+| `idx` | Posição atual nos vetores circulares | `main` | `main` |
 
-**Por que `volatile`:** `rx_x`, `rx_y`, `rx_on`, `timeout` e `tick_20ms` são escritas dentro de interrupções e lidas no `main`. Sem `volatile`, o compilador pode guardar o valor num registrador e o `main` nunca enxergaria a mudança. Os vetores da média móvel só são usados no `main`, então não precisam.
+As variáveis escritas em rotinas de interrupção e lidas no laço principal são declaradas `volatile`, para impedir que o compilador mantenha seus valores em registradores e deixe de observar as alterações. As estruturas da média móvel são manipuladas apenas no `main` e dispensam o qualificador.
 
-**Por que 8 amostras:** 8 × 20 ms = 160 ms de rampa. É suave o suficiente para não dar "tranco" e rápido o bastante para o carro responder. Além disso, dividir por 8 é barato para o MSP430.
+A janela da média móvel foi fixada em 8 amostras. Com a atualização a cada 20 ms, resulta em uma rampa de 160 ms, suficiente para suavizar o comando sem comprometer a resposta do veículo. Além disso, a divisão por 8 é uma operação de baixo custo computacional.
 
-### 3.2 Clock — `ini_ucon`
+### 4.2 Sistema de clock — `ini_ucon`
 
 ```c
 void ini_ucon(void){
@@ -153,17 +171,17 @@ void ini_ucon(void){
 }
 ```
 
-| Linha | Motivo |
+| Instrução | Efeito |
 |---|---|
-| `WDTCTL = WDTPW + WDTHOLD` | Para o watchdog; senão o chip reinicia sozinho |
-| `DCOCTL = CALDCO_1MHZ` e `BCSCTL1 = CALBC1_1MHZ` | Constantes de calibração de fábrica que ajustam o DCO para 1 MHz |
-| `BCSCTL2 = 0` | SMCLK sem divisor: **SMCLK = 1 MHz** |
-| `BCSCTL3 = 0` | Não usamos cristal externo |
-| `__enable_interrupt()` | Habilita interrupções globalmente |
+| `WDTCTL = WDTPW + WDTHOLD` | Interrompe o watchdog, evitando reinicializações |
+| `DCOCTL` e `BCSCTL1` com as constantes `CALDCO_1MHZ` e `CALBC1_1MHZ` | Carrega a calibração de fábrica do DCO em 1 MHz |
+| `BCSCTL2 = 0` | SMCLK sem divisor: SMCLK = 1 MHz |
+| `BCSCTL3 = 0` | Sem cristal externo |
+| `__enable_interrupt()` | Habilita interrupções mascaráveis |
 
-**Por que 1 MHz e não 16 MHz:** a corrente ativa de um MSP430 cresce aproximadamente de forma proporcional à frequência. Neste projeto a CPU faz poucas contas a cada 20 ms (duas médias, uma mistura e duas atribuições de CCR), então a CPU fica ociosa na maior parte do tempo, mesmo a 1 MHz. O critério foi **escolher o menor clock calibrado que atende o periférico mais exigente com folga**: UART a 9600 baud (divisor 104, erro baixo), PWM de 256 níveis e base de tempo de 20 ms.
+**Critério de escolha do clock.** A corrente de operação de um microcontrolador CMOS cresce aproximadamente de forma proporcional à frequência de clock. O processamento por ciclo de 20 ms é reduzido (duas médias móveis, a mistura diferencial e duas atribuições de registradores de comparação), de modo que a carga computacional é pequena frente ao intervalo disponível. Adotou-se, portanto, o menor clock calibrado que atende com folga o periférico mais exigente: UART a 9600 baud (divisor 104, com erro reduzido), PWM com 256 níveis e base de tempo de 20 ms.
 
-### 3.3 Pinos — `ini_p1_p2`
+### 4.3 Configuração dos pinos — `ini_p1_p2`
 
 ```c
 void ini_p1_p2(void){
@@ -178,17 +196,17 @@ void ini_p1_p2(void){
 }
 ```
 
-Cada lado do chassi (2 motores em paralelo) usa **1 canal da ponte H**, que precisa de 1 pino de PWM (velocidade) e 2 de direção.
+Cada lado do veículo (dois motores em paralelo) ocupa um canal da ponte H, que requer um sinal de PWM (velocidade) e dois sinais de direção.
 
 | Função | Pino | Configuração |
 |---|---|---|
-| PWM esquerdo (TA1.1) | P2.1 | saída + `P2SEL` (função do timer) |
-| PWM direito (TA1.2) | P2.4 | saída + `P2SEL` (função do timer) |
-| Direção esquerda (IN1 / IN2) | P1.4 / P1.5 | saída digital, começam em 0 (motores parados) |
-| Direção direita (IN3 / IN4) | P1.6 / P1.7 | saída digital, começam em 0 |
-| UART RXD / TXD | P1.1 / P1.2 | `P1SEL` + `P1SEL2` |
+| PWM esquerdo (TA1.1) | P2.1 | Saída com função alternativa (`P2SEL`) |
+| PWM direito (TA1.2) | P2.4 | Saída com função alternativa (`P2SEL`) |
+| Direção esquerda (IN1/IN2) | P1.4 / P1.5 | Saídas digitais, inicializadas em nível baixo |
+| Direção direita (IN3/IN4) | P1.6 / P1.7 | Saídas digitais, inicializadas em nível baixo |
+| UART (RXD/TXD) | P1.1 / P1.2 | Função alternativa (`P1SEL` e `P1SEL2`) |
 
-### 3.4 Timer0 — base de tempo de 20 ms — `ini_t0`
+### 4.4 Base de tempo — `ini_t0`
 
 ```c
 void ini_t0(void){
@@ -198,18 +216,19 @@ void ini_t0(void){
 }
 ```
 
-**Requisito atendido:** média móvel (aceleração e direção) com intervalo fixo.
+**Finalidade.** A média móvel só possui resposta temporal previsível se for atualizada em intervalos constantes. Caso fosse executada a cada pacote recebido, o comportamento dependeria da taxa de envio do outro kit. O Timer0 fornece, então, uma interrupção periódica de 20 ms (50 Hz).
 
-**Por que existe:** se a média móvel rodasse a cada pacote recebido, a suavização dependeria da taxa de envio do outro kit. Com um timer, a média é atualizada em intervalos exatos.
+**Dimensionamento:**
 
-**Conta:**
+```
+f_timer = SMCLK / divisor = 1 MHz / 8 = 125 kHz
+contagens = 125 kHz × 20 ms = 2500
+TA0CCR0 = contagens − 1 = 2499
+```
 
-- SMCLK = 1 MHz; `ID0 + ID1` divide por 8, então o timer conta a **125 kHz**
-- 20 ms × 125 kHz = 2500 contagens, então `TA0CCR0 = 2500 - 1 = 2499`
-- `TASSEL1` = SMCLK, `MC0` = modo up (conta de 0 até CCR0 e recomeça), `TACLR` zera o contador
-- `CCIE` habilita a interrupção quando o contador chega em CCR0
+O modo *up* (`MC0`) faz o contador variar de 0 a `TA0CCR0`, de modo que o período corresponde a `TA0CCR0 + 1` contagens. `CCIE` habilita a interrupção de comparação do módulo 0.
 
-### 3.5 Timer1 — PWM dos motores — `ini_t1PWM`
+### 4.5 Geração de PWM — `ini_t1PWM`
 
 ```c
 void ini_t1PWM(void){
@@ -222,20 +241,20 @@ void ini_t1PWM(void){
 }
 ```
 
-**Requisito atendido:** geração de sinais PWM para os motores, acionados por módulos ponte H.
+**Finalidade.** O Timer1_A gera dois sinais PWM independentes (canais CCR1 e CCR2, disponíveis em P2.1 e P2.4). A independência dos canais permite produzir curvas por diferença de velocidade entre os lados.
 
-**Por que 2 canais:** esquerda e direita precisam de velocidades independentes, é isso que permite fazer curvas por diferença de velocidade. O Timer1_A tem os canais CCR1 e CCR2, que saem em P2.1 e P2.4.
+**Dimensionamento:**
 
-**Conta:**
+```
+f_PWM = 1 MHz / (TA1CCR0 + 1) = 1 MHz / 256 ≈ 3,9 kHz
+resolução = 256 níveis
+```
 
-- Sem divisor, o timer conta a 1 MHz
-- `TA1CCR0 = 255` dá um período de 256 contagens, ou seja, 1 MHz / 256 ≈ **3,9 kHz**
-- Como o período é 256 e a velocidade vai de 0 a 255, **o duty é igual à velocidade**: `TA1CCR1 = velocidade`, sem nenhuma conta extra
-- `OUTMOD0 + OUTMOD1 + OUTMOD2` = modo 7 (reset/set): a saída fica em 1 de 0 até CCRx e em 0 de CCRx até CCR0
+Como o período é de 256 contagens e a velocidade varia de 0 a 255, o ciclo de trabalho é numericamente igual à velocidade, dispensando conversões: `TA1CCR1 = velocidade`. O modo de saída 7 (*reset/set*, `OUTMOD0 + OUTMOD1 + OUTMOD2`) mantém a saída em nível alto de 0 até `CCRx` e em nível baixo de `CCRx` até `CCR0`.
 
-**Observação:** 3,9 kHz está na faixa audível e alguns motores "chiam". Se incomodar, use `TA1CCR0 = 127` (≈ 7,8 kHz, 128 níveis) e troque `TA1CCR1 = vel` por `TA1CCR1 = vel >> 1` (idem para o CCR2).
+**Observação.** A frequência de 3,9 kHz situa-se na faixa audível e pode produzir ruído nos motores. Uma alternativa é adotar `TA1CCR0 = 127` (≈ 7,8 kHz, 128 níveis), com deslocamento de um bit à direita no valor atribuído aos registradores `TA1CCR1` e `TA1CCR2`.
 
-### 3.6 UART — `ini_UART`
+### 4.6 Configuração da UART — `ini_UART`
 
 ```c
 void ini_UART(void){
@@ -248,18 +267,18 @@ void ini_UART(void){
 }
 ```
 
-**Requisito atendido:** configuração da interface UART do kit do chassi (módulo Bluetooth).
+| Instrução | Efeito |
+|---|---|
+| `UCSSEL1` | Fonte de clock da UART: SMCLK (1 MHz) |
+| `UCSWRST` | Mantém a USCI em reset durante a configuração; é limpo ao final |
+| `UCA0BR0 = 104`, `UCA0BR1 = 0` | Divisor de baud rate: 1 000 000 / 9600 ≈ 104,17 |
+| `UCA0MCTL = UCBRS0` | Modulação de segundo estágio = 1, que compensa a parte fracionária (0,17) do divisor |
+| `UCA0CTL0` inalterado | Formato 8N1 (8 bits, sem paridade, 1 stop bit) |
+| `IE2 = UCA0RXIE` | Interrupção a cada byte recebido |
 
-**Conta (baud rate 9600):**
+Os valores `UCBRx = 104`, `UCBRSx = 1` e `UCBRFx = 0` correspondem à entrada de 1 MHz / 9600 baud da tabela de baud rates do *MSP430x2xx Family User's Guide* (SLAU144). Apenas a interrupção de recepção é habilitada, pois o chassi não transmite.
 
-- `UCSSEL1`: fonte de clock = SMCLK (1 MHz)
-- 1 000 000 / 9600 = 104,17, então `UCA0BR0 = 104` e `UCA0BR1 = 0`
-- `UCBRS0` (modulação = 1) compensa a parte fracionária (0,17). Os valores 104 / UCBRS = 1 / UCBRF = 0 vêm da tabela de baud rates do User's Guide (SLAU144) para 1 MHz e 9600
-- Padrão 8N1: como `UCA0CTL0` não é alterado, fica 8 bits, sem paridade, 1 stop bit
-- `UCSWRST` mantém a USCI em reset durante a configuração; é limpo no final
-- `IE2 = UCA0RXIE` gera interrupção a cada byte recebido (só recebemos, então não habilitamos a de TX)
-
-### 3.7 ISR da UART — leitura do protocolo — `RTI_UART_RX`
+### 4.7 Recepção do protocolo — `RTI_UART_RX`
 
 ```c
 #pragma vector=USCIAB0RX_VECTOR
@@ -300,30 +319,26 @@ __interrupt void RTI_UART_RX(void){
 }
 ```
 
-**Requisito atendido:** leitura dos comandos recebidos da UART/Bluetooth.
+A rotina implementa uma **máquina de estados finitos** que reconstrói o pacote a partir dos bytes recebidos individualmente.
 
-Os bytes chegam um por vez, então uma **máquina de estados** monta o pacote:
+| Estado | Condição de entrada | Ação | Próximo estado |
+|---|---|---|---|
+| 0 | Qualquer byte | Se `b == 0xAA`, reconhece o cabeçalho; caso contrário, descarta | 1 (se cabeçalho) |
+| 1 | Byte seguinte | Armazena X | 2 |
+| 2 | Byte seguinte | Armazena Y | 3 |
+| 3 | Byte seguinte | Armazena status | 4 |
+| 4 | Byte seguinte | Compara `b` com `x ^ y ^ st`; se igual, publica os valores e zera `timeout` | 0 |
 
-| Estado | O que faz |
-|---|---|
-| 0 | Ignora tudo até aparecer `0xAA` (cabeçalho) |
-| 1 | Guarda X |
-| 2 | Guarda Y |
-| 3 | Guarda o status (botão) |
-| 4 | Recalcula `x ^ y ^ st` e compara com o byte recebido. Se bater, atualiza `rx_x`, `rx_y`, `rx_on` e zera `timeout`. Em qualquer caso volta ao estado 0 |
+Características relevantes:
 
-Pontos importantes:
+- As variáveis `estado`, `x`, `y` e `st` são `static`, preservando seu valor entre ativações da interrupção.
+- Os valores acessados pelo laço principal (`rx_x`, `rx_y`, `rx_on`) são atualizados **somente quando o pacote é íntegro**. Pacotes corrompidos não chegam aos atuadores.
+- O contador `timeout` é zerado apenas por pacotes válidos, constituindo um indicador de que o enlace está ativo.
+- A leitura de `UCA0RXBUF` limpa automaticamente a flag de recepção.
+- A rotina não desperta a CPU: o laço principal consome os dados no próximo tick de 20 ms.
+- A comparação do cabeçalho utiliza `==`. O emprego de `=` (atribuição) compilaria sem erro, mas tornaria a condição sempre verdadeira e inviabilizaria a sincronização.
 
-- As variáveis `estado`, `x`, `y`, `st` são `static`: mantêm o valor entre uma chamada da interrupção e a próxima.
-- Os valores públicos (`rx_x`, `rx_y`, `rx_on`) **só são atualizados com pacote íntegro**. Um pacote corrompido nunca chega ao motor.
-- `timeout` só zera com pacote **válido**: é isso que indica "comunicação viva".
-- Ler `UCA0RXBUF` já limpa a flag de recepção, então não é preciso limpá-la manualmente.
-- A ISR **não acorda a CPU**: não há nada para o `main` fazer a cada byte. Ele usa os dados no próximo tick de 20 ms.
-- O comparador é `==` (comparação). Um `=` aqui (atribuição) compila sem aviso, mas faz o `if` sempre verdadeiro e destrói a sincronização.
-
-Detalhes do protocolo (por que `0xAA`, como o checksum funciona) estão na [seção 5](#5-como-a-comunicação-funciona).
-
-### 3.8 ISR do Timer0 — o "relógio" de 20 ms — `RTI_T0`
+### 4.8 Base de tempo — `RTI_T0`
 
 ```c
 #pragma vector=TIMER0_A0_VECTOR
@@ -336,11 +351,9 @@ __interrupt void RTI_T0(void){
 }
 ```
 
-- `tick_20ms = 1` só **sinaliza** que passou o tempo. O trabalho pesado fica no `main`, para a interrupção ser curta.
-- `timeout++` conta quanto tempo passou sem pacote válido (a trava em 255 evita estouro do `unsigned char`).
-- `__bic_SR_register_on_exit(LPM0_bits)` limpa os bits de baixo consumo do registrador de status que foi salvo na pilha. Ao sair da interrupção, a CPU volta **acordada** e o `main` continua de onde dormiu.
+A rotina apenas sinaliza o decurso do intervalo (`tick_20ms`), mantendo curto o tempo em interrupção, e incrementa `timeout` com saturação em 255 para evitar estouro. A macro `__bic_SR_register_on_exit(LPM0_bits)` limpa os bits de baixo consumo do registrador de status salvo na pilha, de modo que a CPU retorna ativa ao fim da interrupção.
 
-### 3.9 Funções dos motores — `motor_esq` e `motor_dir`
+### 4.9 Acionamento dos motores — `motor_esq` e `motor_dir`
 
 ```c
 void motor_esq(int vel){
@@ -368,19 +381,14 @@ void motor_dir(int vel){
 }
 ```
 
-**Requisito atendido:** PWM para os motores, via ponte H.
+O argumento `vel` pertence ao intervalo [−255, 255]. O **sinal** determina o sentido de rotação, por meio dos pinos de direção da ponte H; o **módulo** é atribuído ao registrador de comparação e define o ciclo de trabalho.
 
-A velocidade vai de **-255 a 255**:
-
-- O **sinal** define a direção (pinos IN1/IN2 ou IN3/IN4 da ponte H): positivo = frente, negativo = ré.
-- O **módulo** vira o duty do PWM. Como `TA1CCR0 = 255`, o valor entra direto no CCR.
-
-| IN1 / IN2 (ou IN3 / IN4) | Resultado |
+| IN1/IN2 (ou IN3/IN4) | Sentido |
 |---|---|
 | 1 / 0 | Frente |
 | 0 / 1 | Ré |
 
-### 3.10 `main` — média móvel e mistura dos motores
+### 4.10 Laço principal — `main`
 
 ```c
 int main(void)
@@ -451,37 +459,34 @@ int main(void)
 }
 ```
 
-Passo a passo:
+O laço principal é organizado em etapas executadas a cada tick de 20 ms:
 
-**1. Dormir em LPM0.** No início de cada volta, `__bis_SR_register(LPM0_bits + GIE)` para a CPU. O SMCLK continua ativo, então timers e UART seguem funcionando. A ISR do Timer0 acorda a CPU a cada 20 ms. O `GIE` vai junto para garantir que as interrupções estejam habilitadas ao dormir. *(Otimização de consumo; não é requisito.)*
+1. **Suspensão em LPM0.** `__bis_SR_register(LPM0_bits + GIE)` interrompe a CPU, mantendo o SMCLK ativo para timers e UART. A interrupção do Timer0 reativa a CPU. O bit `GIE` é incluído para garantir interrupções habilitadas durante a suspensão.
+2. **Verificação do tick.** A flag `tick_20ms` assegura que o processamento ocorra somente na base de tempo fixa, ainda que a CPU seja reativada por outro evento.
+3. **Parada de segurança.** Se `rx_on == 0` ou `timeout > 15` (da ordem de 300 ms sem pacote válido), os buffers são zerados e os motores parados. A limpeza dos buffers garante que, ao religar, a aceleração parta de zero, e não de um valor residual.
+4. **Centralização.** O valor recebido (0 a 255, centro em 128) é convertido em grandeza com sinal por `(valor − 128) × 2`, resultando em, aproximadamente, −256 a +254, posteriormente limitado a ±255.
+5. **Zona morta.** Valores com módulo inferior a 10 são anulados. Como a escala foi multiplicada por 2, equivale a ±5 no valor bruto de 0 a 255. A medida evita movimento espúrio quando o potenciômetro não repousa exatamente no centro.
+6. **Média móvel de 8 amostras**, uma para a aceleração e outra para a direção. A soma é atualizada de forma incremental: subtrai-se a amostra mais antiga, adiciona-se a nova e divide-se por 8. A implementação evita somar todo o vetor a cada ciclo.
+7. **Mistura diferencial.**
 
-**2. Conferir o tick.** A CPU também pode acordar por outro motivo; a flag `tick_20ms` garante que o trabalho só rode no tick de 20 ms, ou seja, a média móvel sempre roda em intervalo fixo.
+```
+esquerda = aceleração + direção
+direita  = aceleração − direção
+```
 
-**3. Failsafe / desligado.** Se `rx_on == 0` ou `timeout > 15` (cerca de 300 ms sem pacote válido), zera os buffers e para os motores. Zerar os buffers é importante: ao religar, a aceleração parte do zero e não de um valor antigo. *(Segurança: se o Bluetooth cair, o carro para sozinho.)*
+Com o joystick apenas à frente (`dir = 0`), os dois lados recebem a mesma velocidade. Com deslocamento lateral, um lado é acelerado e o outro desacelerado, produzindo a curva. O resultado é limitado a ±255 antes de ser enviado às funções de acionamento.
 
-**4. Centralizar.** O joystick manda 0 a 255 com centro em 128. Fazendo `(valor - 128) * 2`, obtemos aproximadamente -256 a +254, a faixa de velocidade com sinal. Depois, os `if` limitam o resultado a ±255.
+**Exemplo numérico.** Para `rx_y = 200` e `rx_x = 128`: `acel = (200 − 128) × 2 = 144` e `dir = 0`. A cada tick, entra no filtro uma amostra de valor 144 e a média cresce 18 unidades (144/8), alcançando 144 após 8 ticks (160 ms). Os dois lados recebem `TA1CCR = 144`, o que corresponde a um ciclo de trabalho de cerca de 56%.
 
-**5. Zona morta (±10).** O potenciômetro nunca fica exatamente no centro. Sem zona morta, o carro "anda sozinho" por ruído. Como a escala foi multiplicada por 2, ±10 equivale a ±5 no valor bruto de 0 a 255.
-
-**6. Média móvel de 8 amostras** (8 × 20 ms = 160 ms), uma para aceleração e outra para direção, como o enunciado exige. Em vez de somar as 8 amostras a cada tick, a soma é atualizada: subtrai a amostra mais antiga, adiciona a nova e divide por 8. Isso dá aceleração e direção suaves e proporcionais ao deslocamento do joystick.
-
-Exemplo: joystick empurrado para frente com `rx_y = 200`. Então `acel = (200 - 128) * 2 = 144`. A cada tick entra uma amostra de 144 e a média sobe 18 por vez (144 / 8), chegando em 144 após 8 ticks (160 ms): **rampa suave de aceleração**.
-
-**7. Mistura diferencial.** `esquerda = acel + dir` e `direita = acel - dir`:
-
-- Joystick só para frente: `dir = 0`, os dois lados andam iguais.
-- Joystick para frente e para o lado: um lado acelera e o outro desacelera, e o carro faz a curva.
-- O resultado é limitado a ±255 antes de ir para `motor_esq` e `motor_dir`.
-
-> O sentido da curva depende de como o joystick foi montado. Se o carro curvar para o lado oposto ao do joystick, troque `acel + dir` e `acel - dir` entre si.
+> O sentido da curva depende da orientação física do joystick. Caso o veículo curve para o lado oposto ao comandado, basta permutar as expressões de `esq` e `dire`.
 
 ---
 
-## 4. Código do joystick
+## 5. Implementação do joystick
 
-Kit que **lê** o joystick e o botão e **envia** o pacote. Todos os requisitos da parte "JOYSTICK microcontrolado" (3,0 pontos) estão aqui.
+O kit do joystick digitaliza os dois eixos, lê o botão, monta o pacote e o transmite. Utiliza o Timer0_A (gatilho do conversor), o ADC10 com DTC e a USCI_A0 (UART).
 
-### 4.1 Variáveis globais e protótipos
+### 5.1 Variáveis globais
 
 ```c
 volatile unsigned int ADC_data_vector[48];
@@ -497,24 +502,22 @@ int cx = 128;
 int cy = 128;
 ```
 
-| Variável | Função |
-|---|---|
-| `ADC_data_vector[48]` | Destino do DTC: 48 conversões por bloco (8 voltas × 6 canais) |
-| `media_x`, `media_y` | Média de 8 amostras de cada eixo (0 a 1023), calculada na ISR |
-| `novo` | Flag: "chegou um bloco novo de dados" |
-| `ligado` | Estado liga/desliga (alternado pelo botão). Começa desligado |
-| `bot_estavel`, `bot_cont` | Estado filtrado do botão e contador do debounce |
-| `calibrado`, `cx`, `cy` | Controle e valores da calibração do centro |
+| Variável | Descrição | Escrita em | Leitura em |
+|---|---|---|---|
+| `ADC_data_vector[48]` | Destino do DTC: 48 conversões por bloco (8 varreduras de 6 canais) | DTC (hardware) | `RTI_ADC10` |
+| `media_x`, `media_y` | Média de 8 amostras de cada eixo (0 a 1023) | `RTI_ADC10` | `main` |
+| `novo` | Indica a disponibilidade de um novo bloco de dados | `RTI_ADC10` | `main` |
+| `ligado` | Estado liga/desliga, alternado pelo botão; inicia em 0 | `ler_botao` | `main`, `ler_botao` |
+| `bot_estavel`, `bot_cont` | Estado filtrado do botão e contador do debounce | `ler_botao` | `ler_botao` |
+| `calibrado`, `cx`, `cy` | Controle e valores da calibração do ponto central | `main` | `main` |
 
-`ADC_data_vector`, `media_x`, `media_y` e `novo` são `volatile` porque são alterados fora do fluxo normal do `main` (o DTC escreve no vetor sem a CPU, e a ISR escreve nas outras).
+Declaram-se `volatile` as variáveis modificadas fora do fluxo do laço principal (pelo DTC ou pela rotina de interrupção). O sistema inicia **desligado** (`ligado = 0`), de modo que o veículo só se movimenta após o primeiro acionamento do botão.
 
-### 4.2 Clock — `ini_ucon`
+### 5.2 Clock — `ini_ucon`
 
-Igual ao do chassi: DCO calibrado em 1 MHz, SMCLK = 1 MHz. O que precisa coincidir entre os dois kits é o **baud rate**, não o clock, mas usar o mesmo valor deixa os registradores da UART idênticos.
+Configuração idêntica à do chassi (DCO em 1 MHz, SMCLK = 1 MHz), o que torna idênticos os registradores da UART nos dois kits. O requisito de compatibilidade é a **taxa de transmissão**, e não o clock. A instrução `BCSCTL3 = LFXT1S1` seleciona o VLO como fonte do ACLK; como o ACLK não é utilizado, não há efeito funcional.
 
-A linha `BCSCTL3 = LFXT1S1` seleciona o VLO como fonte do ACLK. O ACLK **não é usado** neste projeto, então a linha não tem efeito prático (veio do código original).
-
-### 4.3 Pinos — `ini_p1_p2`
+### 5.3 Configuração dos pinos — `ini_p1_p2`
 
 ```c
 void ini_p1_p2(void){
@@ -532,15 +535,15 @@ void ini_p1_p2(void){
 
 | Pino | Função | Configuração |
 |---|---|---|
-| P1.4 (A4) | Eixo X do joystick (direção) | entrada analógica (`ADC10AE0`, em `ini_adc10`) |
-| P1.5 (A5) | Eixo Y do joystick (aceleração) | entrada analógica (`ADC10AE0`) |
-| P2.0 | Botão (SW do joystick) | entrada com **pull-up interno** (`P2REN` + `P2OUT`) |
-| P1.0 | LED vermelho da placa | saída; acende quando `ligado = 1` |
-| P1.1 / P1.2 | UART RXD / TXD | `P1SEL` + `P1SEL2` |
+| P1.4 (A4) | Eixo X (direção) | Entrada analógica (`ADC10AE0`) |
+| P1.5 (A5) | Eixo Y (aceleração) | Entrada analógica (`ADC10AE0`) |
+| P2.0 | Botão | Entrada com resistor de *pull-up* interno |
+| P1.0 | LED indicador | Saída; aceso quando `ligado = 1` |
+| P1.1 / P1.2 | UART (RXD/TXD) | Função alternativa (`P1SEL` e `P1SEL2`) |
 
-**Por que pull-up interno:** `P2REN = BIT0` ativa o resistor e `P2OUT = BIT0` escolhe pull-**up**. O pino fica em 1 sem apertar e vai a 0 quando o botão encosta no GND. Não precisa de resistor externo.
+O *pull-up* interno é obtido com `P2REN = BIT0` (habilita o resistor) e `P2OUT = BIT0` (seleciona *pull-up*). O pino permanece em nível alto com o botão solto e vai a nível baixo ao ser pressionado, dispensando resistor externo.
 
-### 4.4 Timer0 — gatilho do ADC — `ini_t0`
+### 5.4 Gatilho do conversor — `ini_t0`
 
 ```c
 void ini_t0(void){
@@ -551,19 +554,20 @@ void ini_t0(void){
 }
 ```
 
-**Requisito atendido:** leitura dos sinais analógicos do joystick com o ADC10.
+O Timer0 gera internamente um sinal PWM (TA0.1) cuja borda de subida dispara cada conversão do ADC10 por hardware, sem intervenção da CPU. O sinal não é roteado a nenhum pino.
 
-**Por que existe:** o Timer0 gera um sinal PWM interno (TA0.1) que **dispara cada conversão por hardware**, sem a CPU participar.
+**Dimensionamento.** O período foi definido de modo que um bloco de 48 conversões do DTC dure aproximadamente 20 ms, produzindo cerca de 50 pacotes por segundo:
 
-**Conta:**
+```
+período do gatilho = 20 ms / 48 ≈ 416,7 µs
+contagens (1 MHz) ≈ 417
+TA0CCR0 = 417 − 1 = 416    (f_gatilho ≈ 2,4 kHz)
+TA0CCR1 = 208              (ciclo de trabalho ≈ 50%; apenas a borda de subida é relevante)
+```
 
-- SMCLK = 1 MHz, sem divisor
-- `TA0CCR0 = 416` dá um período de 417 contagens, ou seja, 1 MHz / 417 ≈ **2,4 kHz** (uma conversão a cada ~417 µs)
-- `TA0CCR1 = 208` dá duty ≈ 50%. Para o ADC só importa a **borda de subida**, que acontece uma vez por período
-- `OUTMOD0 + OUTMOD1 + OUTMOD2` = modo 7 (reset/set)
-- O sinal não sai em nenhum pino: ele é roteado internamente para o ADC10
+**Restrição inferior.** O período do gatilho deve exceder a duração de uma conversão completa: 8 ciclos de amostragem + 13 de conversão = 21 ciclos de ADC10CLK = 84 µs (com ADC10CLK = 250 kHz). O período adotado de 417 µs atende a esse limite com margem superior a 4×.
 
-### 4.5 ADC10 + DTC — `ini_adc10`
+### 5.5 Conversor A/D e DTC — `ini_adc10`
 
 ```c
 void ini_adc10(void){
@@ -578,47 +582,55 @@ void ini_adc10(void){
 }
 ```
 
-**Requisito atendido:** leitura dos sinais analógicos (eixos X e Y) com o ADC10.
+**Registrador `ADC10CTL0`**
 
-**`ADC10CTL0`**
-
-| Bit | Motivo |
+| Campo | Efeito |
 |---|---|
 | `ADC10SHT0` | Tempo de amostragem de 8 ciclos de ADC10CLK |
 | `ADC10ON` | Liga o núcleo do conversor |
-| `ADC10IE` | Interrupção ao final de cada bloco de 48 conversões |
-| (`SREF` = 0, padrão) | VR+ = VCC e VR- = GND: o fundo de escala é a tensão de alimentação |
-| (`MSC` = 0, padrão) | Uma conversão por borda do gatilho |
+| `ADC10IE` | Interrupção ao final de cada bloco do DTC |
+| `SREF = 0` (padrão) | VR+ = VCC e VR− = GND |
+| `MSC = 0` (padrão) | Uma conversão por borda do gatilho |
 
-**`ADC10CTL1`**
+**Registrador `ADC10CTL1`**
 
-| Bits | Valor | Motivo |
+| Campo | Efeito |
+|---|---|
+| `INCH0 + INCH2` | Canal mais alto da sequência: A5 |
+| `SHS0` | Gatilho: saída TA0.1 do Timer0 |
+| `ADC10SSEL0 + ADC10SSEL1` | Fonte de clock: SMCLK |
+| `ADC10DIV0 + ADC10DIV1` | Divisão por 4: ADC10CLK = 250 kHz |
+| `CONSEQ0 + CONSEQ1` | Sequência de canais repetida |
+
+No modo de sequência, o ADC10 converte desde o canal indicado em `INCH` até A0, em ordem decrescente. Com A5 como canal mais alto, cada varredura compreende seis conversões (A5, A4, A3, A2, A1, A0), das quais apenas A5 (eixo Y) e A4 (eixo X) são aproveitadas.
+
+**Tempo de amostragem.** O critério adotado é
+
+```
+t_sample > (Rs + Ri) · ln(2¹¹) · Ci
+```
+
+com Ri = 2 kΩ (resistência do multiplexador), Ci = 27 pF e ln(2¹¹) ≈ 7,625. Para um potenciômetro de 10 kΩ (valor típico, a confirmar para o componente utilizado):
+
+```
+t_sample > (10 kΩ + 2 kΩ) × 7,625 × 27 pF ≈ 2,47 µs
+```
+
+Com ADC10CLK = 250 kHz (período de 4 µs), o mínimo seria atendido com 4 ciclos (16 µs). Foram adotados 8 ciclos (32 µs), configuração que mantém folga de projeto sem prejudicar a taxa, uma vez que o intervalo entre disparos é de 417 µs.
+
+**DTC (*Data Transfer Controller*).** O DTC transfere cada resultado de conversão diretamente para a RAM, sem intervenção da CPU, e gera uma única interrupção por bloco.
+
+| Registrador | Valor | Efeito |
 |---|---|---|
-| `INCH0 + INCH2` | canal 5 | Maior canal da sequência (A5) |
-| `SHS0` | gatilho = TA0.OUT1 | O Timer0 dispara cada conversão |
-| `ADC10SSEL0 + ADC10SSEL1` | SMCLK | Fonte de clock do ADC |
-| `ADC10DIV0 + ADC10DIV1` | divide por 4 | ADC10CLK = 1 MHz / 4 = 250 kHz (ver [pontos de atenção](#8-pontos-de-atenção)) |
-| `CONSEQ0 + CONSEQ1` | sequência de canais repetida | Converte A5, A4, A3, A2, A1, A0 e recomeça |
+| `ADC10DTC0 = ADC10CT` | Transferência contínua | Ao completar um bloco, reinicia do início do vetor |
+| `ADC10DTC1 = 48` | 48 transferências | 8 varreduras × 6 canais |
+| `ADC10SA` | Endereço de `ADC_data_vector` | Destino da primeira transferência |
 
-**Por que a sequência tem 6 canais:** no modo sequência, o ADC10 converte do canal `INCH` **descendo até A0**. Escolhendo A5 como maior canal, cada volta tem 6 conversões (A5, A4, A3, A2, A1, A0). Só A5 (Y) e A4 (X) interessam; os outros 4 são convertidos e descartados.
+**Taxa resultante.** Um bloco de 48 conversões a ≈ 2,4 kHz dura cerca de 20 ms, definindo a taxa de envio de pacotes (~50 por segundo).
 
-**Tempo de amostragem (conta do professor):** `t_sample > (Rs + 2 kΩ) × 7,625 × 27 pF`. Para um potenciômetro de 10 kΩ, `t_sample > 2,47 µs`. Com ADC10CLK = 250 kHz (período de 4 µs), 8 ciclos = 32 µs, muito acima do mínimo.
+`ADC10AE0 = BIT4 + BIT5` habilita a função analógica dos pinos P1.4 e P1.5. A habilitação de conversões (`ENC`) é a última instrução, pois a maior parte dos campos de configuração só pode ser alterada com `ENC = 0`.
 
-**DTC (Data Transfer Controller):**
-
-| Registrador | Valor | Motivo |
-|---|---|---|
-| `ADC10DTC0 = ADC10CT` | transferência contínua | Ao completar um bloco, recomeça sozinho do início do vetor |
-| `ADC10DTC1 = 48` | 48 transferências por bloco | 8 voltas × 6 canais |
-| `ADC10SA` | endereço de `ADC_data_vector` | Onde o DTC grava o primeiro resultado |
-
-O DTC copia cada resultado para a RAM **sem a CPU**, e só gera **uma** interrupção ao completar os 48 valores.
-
-**Duração de um bloco:** 48 conversões a ~2,4 kHz ≈ **20 ms**. É isso que define o ritmo de envio: **cerca de 50 pacotes por segundo**.
-
-**`ADC10AE0 = BIT4 + BIT5`** liga o modo analógico em P1.4 e P1.5 (desliga o buffer digital desses pinos). **`ADC10CTL0 |= ENC`** habilita as conversões e vai por último, porque a maioria dos bits de configuração só pode ser alterada com `ENC = 0`.
-
-### 4.6 ISR do ADC10 — média das amostras — `RTI_ADC10`
+### 5.6 Cálculo das médias — `RTI_ADC10`
 
 ```c
 #pragma vector=ADC10_VECTOR
@@ -638,16 +650,19 @@ __interrupt void RTI_ADC10(void){
 }
 ```
 
-Como cada volta tem 6 canais na ordem A5, A4, A3, A2, A1, A0:
+O vetor armazena os resultados na ordem de conversão, ou seja, A5, A4, A3, A2, A1, A0, repetidos oito vezes:
 
-- posição `k` (0, 6, 12, ..., 42) contém A5, o eixo **Y**
-- posição `k + 1` contém A4, o eixo **X**
+```
+índice:  0   1   2   3   4   5 | 6   7   8 ...
+canal:   A5  A4  A3  A2  A1  A0| A5  A4  A3 ...
+         Y   X   (descartados)   Y   X
+```
 
-São 8 valores de cada eixo; `>> 3` divide por 8, resultando na média (0 a 1023). Isso reduz o ruído do potenciômetro. Depois a ISR avisa o `main` (`novo = 1`) e acorda a CPU.
+Os índices `k` (0, 6, ..., 42) correspondem ao eixo Y e `k + 1` ao eixo X. A divisão por 8 (`>> 3`) produz a média de 8 amostras por eixo, o que atenua o ruído. A soma máxima (8 × 1023 = 8184) cabe em 16 bits. Ao final, a rotina sinaliza o laço principal e reativa a CPU.
 
-### 4.7 Funções auxiliares
+### 5.7 Funções auxiliares
 
-**`ajusta`: converte a média (10 bits) para 0 a 255 com centro em 128**
+**Normalização — `ajusta`**
 
 ```c
 unsigned char ajusta(unsigned int media, int centro){
@@ -658,13 +673,21 @@ unsigned char ajusta(unsigned int media, int centro){
 }
 ```
 
-- `media >> 2` reduz de 10 para 8 bits (0 a 1023 vira 0 a 255)
-- `- centro + 128` desloca para que a posição de repouso do joystick vire exatamente 128
-- Os `if` limitam o resultado ao intervalo de 1 byte
+A função (i) reduz a resolução de 10 para 8 bits (`>> 2`), (ii) desloca a escala para que a posição de repouso corresponda a 128, e (iii) satura o resultado em [0, 255]. A variável intermediária é do tipo `int` (com sinal) para que resultados negativos possam ser detectados e saturados, em vez de sofrerem *wrap-around*.
 
-**Calibração (no `main`, na primeira leitura):** `cx = media_x >> 2; cy = media_y >> 2;`. Cada potenciômetro tem um centro um pouco diferente de 512. Medindo o centro **uma vez ao ligar**, o chassi recebe 128 com o joystick solto. **O joystick precisa estar solto ao ligar a placa.**
+**Calibração do ponto central** (executada no `main` na primeira leitura):
 
-**`ler_botao`: debounce e liga/desliga**
+```c
+if(!calibrado){
+  cx = media_x >> 2;
+  cy = media_y >> 2;
+  calibrado = 1;
+}
+```
+
+O ponto central de cada potenciômetro difere do valor nominal (512). A medição única na inicialização assume que o joystick esteja em repouso e adota o valor lido como centro. **Se o dispositivo for energizado com o joystick deslocado, o centro será adotado incorretamente**; a correção consiste em reiniciar a placa com o joystick em repouso.
+
+**Leitura do botão — `ler_botao`**
 
 ```c
 void ler_botao(void){
@@ -687,15 +710,9 @@ void ler_botao(void){
 }
 ```
 
-**Requisito atendido:** push-button para ligar/desligar o joystick e o veículo.
+A função é executada uma vez por bloco do ADC (~20 ms). A transição do estado do botão só é aceita após **três leituras consecutivas** diferentes do estado estável (~60 ms), filtrando o ruído de contato (*debounce*). Apenas a borda de descida (acionamento) alterna o estado `ligado`; a liberação do botão não produz efeito. O LED P1.0 reflete o valor de `ligado`.
 
-- Chamada a cada ~20 ms (a cada bloco do ADC).
-- O botão só muda de estado depois de **3 leituras seguidas diferentes** (~60 ms). Isso elimina o "quique" do contato mecânico.
-- Só a **borda de descida** (apertar, `atual == 0`) alterna o estado: `ligado ^= 1`.
-- O LED P1.0 espelha `ligado`.
-- O sistema **começa desligado**: o carro só anda depois do primeiro aperto.
-
-### 4.8 UART e protocolo — `ini_UART`, `envia_char`, `envia_pacote`
+### 5.8 Transmissão — `ini_UART`, `envia_char` e `envia_pacote`
 
 ```c
 void ini_UART(void){
@@ -720,15 +737,13 @@ void envia_pacote(unsigned char x, unsigned char y, unsigned char st){
 }
 ```
 
-**Requisitos atendidos:** protocolo de envio ao chassi (1,0) e configuração da UART do joystick (1,5).
+- `ini_UART` replica a configuração do chassi (9600 baud, 8N1), sem habilitar a interrupção de recepção, pois o joystick apenas transmite.
+- `envia_char` aguarda a flag `UCA0TXIFG` (buffer de transmissão livre) antes de escrever em `UCA0TXBUF`. Sem essa espera, um byte poderia sobrescrever o anterior ainda não transferido ao registrador de deslocamento. A escrita no buffer limpa a flag automaticamente.
+- `envia_pacote` emite os cinco bytes na ordem esperada pela máquina de estados do chassi.
 
-- `ini_UART` é a mesma do chassi (9600, 8N1), mas **sem** `UCA0RXIE`, porque o joystick não recebe nada.
-- `envia_char` espera a flag `UCA0TXIFG` (buffer de transmissão livre) antes de escrever. Sem essa espera, o segundo byte sobrescreveria o primeiro e o pacote sairia corrompido. A escrita em `UCA0TXBUF` limpa a flag automaticamente.
-- `envia_pacote` chama `envia_char` 5 vezes, **na ordem que a máquina de estados do chassi espera**.
+**Temporização.** Cada byte ocupa 10 bits no enlace (start, 8 dados, stop): 10 / 9600 ≈ 1,04 ms. O pacote de 5 bytes consome ≈ 5,2 ms, valor inferior ao período de 20 ms entre pacotes. A função é bloqueante, o que é aceitável porque o joystick não executa tarefas concorrentes que dependam dessa janela.
 
-**Tempo:** cada byte tem 10 bits (start + 8 dados + stop). A 9600 baud, 1 byte ≈ 1,04 ms e 1 pacote (5 bytes) ≈ 5,2 ms, que cabe com folga nos 20 ms entre pacotes. A função é bloqueante, o que não é problema aqui porque o joystick não tem outra tarefa urgente.
-
-### 4.9 `main` do joystick
+### 5.9 Laço principal — `main`
 
 ```c
 int main(void)
@@ -766,160 +781,168 @@ int main(void)
 }
 ```
 
-- **Ordem das inicializações:** o `ini_t0` fica por último. Assim, o primeiro disparo do ADC só acontece com o ADC e a UART já prontos.
-- A CPU **dorme em LPM0** até a ISR do ADC10 acordá-la (a cada ~20 ms). Isso é útil num kit alimentado por bateria pequena.
-- A cada bloco novo: calibra (só na primeira vez), lê o botão, converte os dois eixos, e envia o pacote com `st = ligado`.
+O Timer0 é inicializado por último, de modo que o primeiro disparo do conversor ocorra apenas quando o ADC10 e a UART já estejam configurados. O laço principal permanece em LPM0 até que a rotina `RTI_ADC10` sinalize a disponibilidade de um novo bloco; a cada ativação, executa a calibração (apenas na primeira vez), a leitura do botão, a normalização dos eixos e o envio do pacote.
+
+**Sequência temporal de um ciclo (~20 ms):**
+
+| Instante | Elemento | Evento |
+|---|---|---|
+| 0 a ~20 ms | Timer0, ADC10, DTC | 48 conversões, uma a cada ~417 µs, armazenadas sem uso da CPU |
+| ~20 ms | `RTI_ADC10` | Cálculo de `media_x` e `media_y`; `novo = 1`; reativação da CPU |
+| em seguida | `main` | Calibração (1ª vez), `ler_botao`, `ajusta`, `envia_pacote` |
+| ~5 ms | UART | Transmissão dos 5 bytes, concorrente ao início do bloco seguinte |
+| restante | CPU | Suspensa em LPM0 |
 
 ---
 
-## 5. Como a comunicação funciona
+## 6. Protocolo de comunicação
 
-### 5.1 Formato do pacote (5 bytes)
+### 6.1 Formato do pacote
 
-| Byte | Conteúdo | Quem produz | Quem consome (chassi) |
+O pacote possui comprimento fixo de 5 bytes.
+
+| Byte | Campo | Descrição |
+|---|---|---|
+| 0 | Cabeçalho | `0xAA`; marca o início do pacote |
+| 1 | X | Direção; 0 a 255, centro em 128 |
+| 2 | Y | Aceleração; 0 a 255, centro em 128 |
+| 3 | Status | 1 = ligado; 0 = desligado |
+| 4 | Checksum | `X ^ Y ^ Status` |
+
+### 6.2 Correspondência entre os subsistemas
+
+| Joystick | Campo | Chassi | Efeito |
 |---|---|---|---|
-| 0 | `0xAA` (cabeçalho) | `envia_pacote` | estado 0: sincroniza |
-| 1 | X (0 a 255, centro 128) → **direção** | `ajusta(media_x, cx)` | estado 1 |
-| 2 | Y (0 a 255, centro 128) → **aceleração** | `ajusta(media_y, cy)` | estado 2 |
-| 3 | Status (1 = ligado, 0 = desligado) | `ligado` | estado 3 |
-| 4 | Checksum = `X ^ Y ^ Status` | `envia_pacote` | estado 4: confere |
+| `ajusta(media_x, cx)` | X | `rx_x` → `dir = (rx_x − 128) × 2` | Direção (curva) |
+| `ajusta(media_y, cy)` | Y | `rx_y` → `acel = (rx_y − 128) × 2` | Aceleração (frente/ré) |
+| `ligado` | Status | `rx_on` | 0 = motores parados |
+| `0xAA` | Cabeçalho | Estado 0 da máquina de estados | Sincronização |
+| `x ^ y ^ st` | Checksum | Estado 4 da máquina de estados | Validação de integridade |
 
-### 5.2 Por que existe o cabeçalho `0xAA`
+### 6.3 Justificativa do cabeçalho
 
-A UART manda bytes soltos, sem nenhuma marcação de "aqui começa uma mensagem". Se o chassi for ligado no meio da transmissão do joystick:
+A UART transmite bytes de forma contínua, sem delimitação de mensagens. Se o receptor for ativado no meio de uma transmissão, o fluxo
 
 ```
 ... 80 | FF | 01 | 7E | AA | 80 | FF | 01 | 7E | AA | ...
 ```
 
-Se o chassi começasse a ler pelo `80`, acharia que ele é o X, que `FF` é o Y, e assim por diante: tudo deslocado, e o carro receberia valores errados. O cabeçalho resolve isso: o estado 0 **ignora tudo até aparecer `0xAA`** e só então começa a montar o pacote. Ele sincroniza os dois kits, tanto na primeira vez quanto depois de qualquer byte perdido ou corrompido.
+poderia ser interpretado com deslocamento: `80` seria lido como X, `FF` como Y, e assim sucessivamente. O cabeçalho resolve o problema: o estado 0 descarta bytes até encontrar `0xAA`, só então iniciando a montagem do pacote. A mesma lógica ressincroniza o receptor após qualquer byte perdido ou corrompido.
 
-**Por que justamente `0xAA`:** não tem nada de mágico, o importante é que seja **igual nos dois kits**. Mas:
+A escolha de `0xAA` é arbitrária, desde que idêntica nos dois kits. Entretanto, o valor `10101010` (bits alternados) é facilmente identificável em osciloscópio, não coincide com `0x00` nem com `0xFF` (padrões frequentes em linha ociosa ou ruído) e é comumente utilizado como byte de sincronização.
 
-- Em binário é `10101010` (bits alternados): vira uma onda quadrada regular, fácil de reconhecer no osciloscópio
-- Não é `0x00` nem `0xFF`, valores que aparecem muito com linha parada, fio solto ou ruído
-- `0xAA` e `0x55` são bytes de sincronização muito usados em protocolos
+**Limitação.** O valor `0xAA` pode ocorrer legitimamente nos dados (por exemplo, X = 170). Isso não afeta a máquina de estados, pois nos estados 1 a 3 o byte é armazenado sem ser comparado ao cabeçalho. O risco restringe-se à perda de um byte no interior do pacote: a máquina se desalinha, o checksum falha, o pacote é descartado e a sincronização é retomada no próximo cabeçalho. Considerando ~50 pacotes por segundo, a perda é de, no máximo, um pacote.
 
-**Limitação:** `0xAA` também pode aparecer dentro dos dados (por exemplo, X = 170). Isso não confunde a máquina de estados, porque nos estados 1, 2 e 3 ela guarda o byte como dado sem olhar se é `0xAA`. O risco é só se um byte for **perdido** no meio do pacote: aí a máquina se desalinha por um pacote, o checksum falha, o pacote é descartado e ela volta ao estado 0, ressincronizando no próximo `0xAA`. Como o joystick manda ~50 pacotes por segundo, perde-se no máximo um pacote.
+### 6.4 Checksum
 
-### 5.3 Como o checksum funciona
+O checksum é a operação OU exclusivo (XOR) bit a bit entre os três bytes de dados, calculada pelo transmissor e recalculada pelo receptor. O XOR produz 1 quando os bits são diferentes e 0 quando são iguais.
 
-O checksum é um "resumo" dos dados, calculado por quem envia e **recalculado** por quem recebe. O operador `^` é o XOR bit a bit: o resultado é 1 quando os bits são diferentes e 0 quando são iguais.
-
-Exemplo com `x = 128`, `y = 200`, `st = 1`:
+Exemplo para X = 128, Y = 200 e Status = 1:
 
 ```
-x  = 128 = 0x80 = 1000 0000
-y  = 200 = 0xC8 = 1100 1000
-        x ^ y   = 0100 1000 = 0x48
-st =   1 = 0x01 = 0000 0001
-   (x^y) ^ st   = 0100 1001 = 0x49
+X       = 0x80 = 1000 0000
+Y       = 0xC8 = 1100 1000
+X ^ Y   = 0x48 = 0100 1000
+Status  = 0x01 = 0000 0001
+(X^Y)^S = 0x49 = 0100 1001
 ```
 
-O que sai no fio, em ordem: `0xAA  0x80  0xC8  0x01  0x49`.
+Sequência transmitida: `0xAA  0x80  0xC8  0x01  0x49`. No estado 4, o chassi calcula `0x80 ^ 0xC8 ^ 0x01 = 0x49`; havendo igualdade com o byte recebido, o pacote é aceito. Em caso de alteração de qualquer byte no trajeto, o checksum recalculado difere do recebido e o pacote é descartado.
 
-No chassi, o estado 4 calcula `0x80 ^ 0xC8 ^ 0x01 = 0x49`, compara com o byte recebido e, se forem iguais, aceita o pacote.
+**Limitações do XOR.** Dois erros no mesmo bit de bytes distintos se cancelam, e a permutação de dois bytes não é detectada. Para o escopo do projeto, trata-se de proteção suficiente e de baixo custo computacional.
 
-Se algum byte mudar no caminho (ruído do Bluetooth, por exemplo), o checksum calculado não bate com o recebido e o pacote é **descartado**.
-
-**Limitações do XOR** (suficientes para este projeto):
-
-- Se dois bytes errarem no mesmo bit, os erros se cancelam
-- Se dois bytes trocarem de ordem (X com Y), o XOR não percebe
-
-### 5.4 Fluxo completo de um pacote
+### 6.5 Fluxo completo de um pacote
 
 ```
-JOYSTICK                                                         CHASSI
-ADC10 -> media_x, media_y                                        rx_x, rx_y, rx_on
-   |                                                                  ^
-ajusta() + ler_botao()                                         RTI_UART_RX
-   |                                                           (máquina de estados)
-envia_pacote()                                                        ^
-   |                                                                  |
-UCA0TXBUF -> P1.2 -> [HC-05] ~~~ ar ~~~ [HC-05] -> P1.1 -> UCA0RXBUF
+JOYSTICK                                                          CHASSI
+ADC10 -> media_x, media_y                                         rx_x, rx_y, rx_on
+   |                                                                   ^
+ajusta() + ler_botao()                                          RTI_UART_RX
+   |                                                            (máquina de estados)
+envia_pacote()                                                         ^
+   |                                                                   |
+UCA0TXBUF -> P1.2 -> [HC-05] ~~~~ ar ~~~~ [HC-05] -> P1.1 -> UCA0RXBUF
 ```
 
-1. A cada ~20 ms o joystick envia 5 bytes pela UART.
-2. Os bytes passam pelo par Bluetooth, que só repassa (o HC-05 se comporta como um fio transparente).
-3. Cada byte recebido dispara a ISR `RTI_UART_RX` no chassi.
-4. Com pacote íntegro, a ISR copia os valores para `rx_x`, `rx_y`, `rx_on` e zera `timeout`.
-5. No próximo tick de 20 ms, o `main` do chassi suaviza, mistura e atualiza os PWMs.
+### 6.6 Parâmetros comuns exigidos
 
-### 5.5 O que precisa ser igual nos dois kits
+Por não haver memória compartilhada, o funcionamento depende da identidade dos seguintes parâmetros nos dois subsistemas:
 
-Como não há memória compartilhada, o "contrato" entre os programas é:
-
-| Item | Valor |
+| Parâmetro | Valor |
 |---|---|
-| Baud rate | 9600, 8N1 (os registradores podem diferir se o clock for diferente, mas a taxa real não) |
-| Formato | cabeçalho `0xAA`, depois X, Y, status, checksum |
-| Checksum | `X ^ Y ^ status` |
-| Valores | 0 a 255 com centro em 128; status 1 = ligado |
+| Taxa de transmissão | 9600 baud, 8N1 (os registradores só diferem se os clocks forem distintos) |
+| Estrutura do pacote | Cabeçalho, X, Y, Status, Checksum |
+| Cálculo do checksum | `X ^ Y ^ Status` |
+| Faixa dos valores | 0 a 255, centro em 128; status 1 = ligado |
 
-Se qualquer um desses mudar de um lado só, o chassi descarta os pacotes e para pelo failsafe.
+A alteração de qualquer um deles em apenas um dos lados resulta em descarte dos pacotes pelo chassi e acionamento do *failsafe*.
 
-### 5.6 Failsafe
+### 6.7 *Failsafe*
 
-O `timeout` sobe a cada tick de 20 ms e só zera com pacote válido. Passando de 15 ticks (~300 ms sem pacote), o `main` do chassi para os motores e zera os buffers. Dessa forma, se o joystick for desligado ou o Bluetooth cair, **o carro para sozinho**.
+O contador `timeout` é incrementado a cada 20 ms e zerado apenas por pacotes válidos. Quando excede 15 ticks (da ordem de 300 ms sem comunicação válida), o laço principal do chassi para os motores e limpa os buffers da média móvel. O veículo é, assim, interrompido automaticamente em caso de desligamento do joystick ou perda do enlace.
 
-### 5.7 Configuração dos módulos HC-05
+Distinguem-se duas situações de parada:
 
-Um HC-05 em cada kit: o do **joystick como master** e o do **chassi como slave**, pareados entre si e com a UART em 9600.
-
-| Passo | Comando AT |
-|---|---|
-| Entrar no modo AT | Segurar o botão do módulo ao ligar a alimentação (LED pisca devagar; UART do modo AT a 38400 baud) |
-| Slave (chassi) | `AT+ROLE=0` e `AT+ADDR?` para descobrir o endereço |
-| Master (joystick) | `AT+ROLE=1`, `AT+CMODE=0` e `AT+BIND=<endereço do slave, com vírgulas>` |
-| Mesma senha nos dois | `AT+PSWD=1234` |
-| Baud rate dos dois | `AT+UART=9600,0,0` |
-
-Os comandos variam um pouco entre versões do módulo; confira no datasheet do seu. O terminal deve enviar CR+LF no fim de cada comando. Depois de pareados, o LED passa a piscar num padrão diferente (normalmente 2 piscadas a cada ~2 s).
+| Situação | Observação no chassi | Mecanismo |
+|---|---|---|
+| Botão em desligado | Pacotes continuam a chegar, com `st = 0` | `rx_on == 0` |
+| Joystick desligado ou enlace perdido | Nenhum pacote chega | `timeout > 15` |
 
 ---
 
-## 6. Conexões e pinagem
+## 7. Configuração dos módulos Bluetooth
 
-São **duas placas MSP430 e dois HC-05**, um par em cada lado:
+Cada kit utiliza um módulo HC-05. Os módulos são pareados entre si: o do **joystick** opera como **master** e o do **chassi** como **slave**, ambos com a UART configurada em 9600 baud. Durante a operação, o par é transparente para o protocolo.
+
+| Etapa | Comando / Procedimento |
+|---|---|
+| Entrada no modo AT | Manter pressionado o botão do módulo durante a energização (LED pisca lentamente; UART do modo AT a 38400 baud) |
+| Módulo do chassi (slave) | `AT+ROLE=0`; `AT+ADDR?` para obter o endereço |
+| Módulo do joystick (master) | `AT+ROLE=1`; `AT+CMODE=0`; `AT+BIND=<endereço do slave, com vírgulas>` |
+| Senha (ambos) | `AT+PSWD=<senha>` |
+| Taxa de transmissão (ambos) | `AT+UART=9600,0,0` |
+
+A sintaxe dos comandos pode variar conforme o firmware do módulo e deve ser conferida na respectiva folha de dados. Os comandos devem ser terminados com CR+LF. Após o pareamento, o padrão de sinalização do LED do módulo muda (usualmente, duas piscadas a cada ~2 s).
+
+---
+
+## 8. Interligação física
+
+O sistema utiliza duas placas MSP430 e dois módulos HC-05. As conexões ocorrem apenas entre cada MSP430 e o HC-05 do mesmo lado; entre os módulos o enlace é sem fio.
 
 ```
-LADO JOYSTICK                                           LADO CHASSI
-[MSP #1] ── 4 fios ── [HC-05 #1] ~~ar~~ [HC-05 #2] ── 4 fios ── [MSP #2]
+LADO JOYSTICK                                              LADO CHASSI
+[MSP430 #1] ─ 4 fios ─ [HC-05 #1] ~~~ ar ~~~ [HC-05 #2] ─ 4 fios ─ [MSP430 #2]
 ```
 
-Os fios existem **só entre cada MSP e o HC-05 do lado dele**. Entre os dois HC-05 não existe fio: é o Bluetooth.
+### 8.1 MSP430 ↔ HC-05 (idêntica nas duas placas)
 
-### 6.1 MSP ↔ HC-05 (igual nas duas placas)
-
-TX é "transmite" e RX é "recebe". Um fio sempre liga quem **fala** a quem **ouve**, por isso a ligação é **cruzada**:
+Uma linha serial conecta o terminal que transmite ao que recebe; por isso, a ligação é **cruzada**.
 
 | LaunchPad | HC-05 |
 |---|---|
 | P1.2 (TXD) | RXD |
 | P1.1 (RXD) | TXD |
 | GND | GND |
-| 3V3 ou 5V (confira o seu módulo) | VCC |
+| 3V3 ou 5V (conforme o módulo) | VCC |
 
-Neste projeto só o joystick transmite dados. O P1.1 do joystick e o P1.2 do chassi quase não são usados, mas ficam ligados por simetria.
+No sistema, apenas o joystick transmite dados. O P1.1 do joystick e o P1.2 do chassi permanecem ligados por simetria. A ligação TX–TX e RX–RX não gera erro, mas o canal permanece sem comunicação.
 
-Se ligar TX com TX e RX com RX, nada chega e nada dá erro: o canal fica mudo. É o erro mais comum.
+### 8.2 Kit do joystick
 
-### 6.2 Placa do joystick
-
-| Pino do MSP | Liga em | Função no código |
+| Pino do MSP430 | Conexão | Função |
 |---|---|---|
-| P1.4 (A4) | VRx do joystick | Eixo X (direção) |
-| P1.5 (A5) | VRy do joystick | Eixo Y (aceleração) |
-| P2.0 | SW do joystick | Botão liga/desliga (pull-up interno, ativo em 0) |
-| P1.0 | LED vermelho da placa | Acende quando `ligado = 1` |
-| P1.2 / P1.1 | RXD / TXD do HC-05 | UART (só TX é usado) |
+| P1.4 (A4) | VRx do joystick | Eixo X |
+| P1.5 (A5) | VRy do joystick | Eixo Y |
+| P2.0 | SW do joystick | Botão (pull-up interno, ativo em nível baixo) |
+| P1.0 | LED da placa | Indicação de `ligado` |
+| P1.2 / P1.1 | RXD / TXD do HC-05 | UART |
 | GND | GND do joystick e do HC-05 | Referência comum |
-| VCC do LaunchPad | + do joystick | Alimentação do joystick |
+| VCC do LaunchPad | Alimentação do joystick | 3,3 V |
 
-**Alimente o joystick com o mesmo VCC do LaunchPad (3,3 V).** O ADC usa o VCC como referência, então o sinal do joystick nunca ultrapassa o fundo de escala. Com 5 V, o sinal passaria da tensão máxima do pino e poderia danificá-lo.
+O módulo do joystick deve ser alimentado com a mesma tensão do microcontrolador, pois o ADC adota VCC como referência. Uma tensão de alimentação superior ao limite do pino de entrada poderia danificá-lo.
 
-### 6.3 Placa do chassi e ponte H L298N
+### 8.3 Kit do chassi e ponte H L298N
 
 | Pino do LaunchPad | Pino da L298N | Função |
 |---|---|---|
@@ -929,101 +952,108 @@ Se ligar TX com TX e RX com RX, nada chega e nada dá erro: o canal fica mudo. �
 | P1.6 | IN3 | Direita, frente |
 | P1.7 | IN4 | Direita, ré |
 | P2.4 (TA1.2) | ENB | PWM dos motores direitos |
-| P1.1 / P1.2 | TXD / RXD do HC-05 | UART (só RX é usado) |
-| GND | GND | **GND comum** |
+| P1.1 / P1.2 | TXD / RXD do HC-05 | UART |
+| GND | GND | Referência comum |
 
-**Lado de potência da L298N:**
+**Circuito de potência:**
 
-| Borne | Liga em |
+| Borne | Conexão |
 |---|---|
-| OUT1 e OUT2 | 2 motores da **esquerda**, em paralelo |
-| OUT3 e OUT4 | 2 motores da **direita**, em paralelo |
-| +12V (ou VS) | Positivo da bateria dos motores |
-| GND | Negativo da bateria **e** um GND do LaunchPad |
+| OUT1 e OUT2 | Dois motores esquerdos, em paralelo |
+| OUT3 e OUT4 | Dois motores direitos, em paralelo |
+| +12V (VS) | Positivo da bateria dos motores |
+| GND | Negativo da bateria e GND do LaunchPad |
 
 ```
 Bateria (+) ──────────► +12V da L298N
 Bateria (−) ──┬───────► GND da L298N
-              └───────► GND do LaunchPad   (GND comum, obrigatório)
+              └───────► GND do LaunchPad    (referência comum obrigatória)
 ```
 
-### 6.4 Jumpers da L298N
+### 8.4 Jumpers da L298N
 
-| Jumper | Onde fica | O que fazer |
+| Jumper | Localização | Procedimento |
 |---|---|---|
-| **ENA** | Borda dos pinos de controle, extremo esquerdo | **Retirar** e ligar o fio do P2.1 |
-| **ENB** | Borda dos pinos de controle, extremo direito | **Retirar** e ligar o fio do P2.4 |
-| **5V-EN** | Perto do bloco de alimentação | **Manter** (ativa o regulador de 5 V) |
+| ENA | Extremo esquerdo da fileira de pinos de controle | Remover; ligar o sinal do P2.1 |
+| ENB | Extremo direito da fileira de pinos de controle | Remover; ligar o sinal do P2.4 |
+| 5V-EN | Próximo ao bloco de alimentação | Manter (habilita o regulador de 5 V) |
 
-Com os jumpers de ENA e ENB colocados, o enable fica preso em 5 V: o PWM não tem efeito e os motores andam sempre a 100%.
+Com os jumpers de ENA e ENB instalados, os habilitadores permanecem em nível alto e o PWM não exerce controle: os motores operam sempre com ciclo de trabalho de 100%.
 
-### 6.5 Alimentação
+### 8.5 Alimentação
 
-| Parte | Alimentação sugerida | Observação |
+| Parte | Alimentação | Observação |
 |---|---|---|
-| Kit do joystick | USB ou bateria pequena | Alimenta também o joystick e o HC-05 |
-| Kit do chassi (LaunchPad) | USB, power bank ou fonte de 5 V | **Não** ligue direto na bateria dos motores |
-| Motores | Bateria própria na L298N | Só o GND se junta ao do LaunchPad |
+| Kit do joystick | USB ou bateria de pequeno porte | Alimenta também o joystick e o HC-05 |
+| Kit do chassi (LaunchPad) | USB, power bank ou fonte de 5 V | Não conectar diretamente à bateria dos motores |
+| Motores | Bateria dedicada, na L298N | Apenas o GND é comum com o LaunchPad |
 
-### 6.6 Cuidados
+### 8.6 Considerações de montagem
 
-- **Tire os jumpers TXD/RXD do LaunchPad** nas duas placas enquanto o HC-05 estiver em P1.1 e P1.2. Se ficarem, o chip USB da placa disputa esses pinos com o Bluetooth. A gravação do programa continua funcionando sem eles.
-- **GND comum** entre MSP, L298N, HC-05 e bateria. Sem isso, nada funciona direito.
-- **Tensão da bateria:** a L298N perde cerca de 1,5 a 2 V internamente, e o regulador de 5 V (jumper 5V-EN) precisa de uns 7 V na entrada. Pilhas Ni-MH têm 1,2 V cada: 4 pilhas dão 4,8 V (pouco), 8 pilhas dão 9,6 V. Com bateria fraca o carro pode não andar mesmo com tudo certo.
-- **Nunca ligue o pino +5V da L298N e o USB do LaunchPad ao mesmo tempo** se o jumper 5V-EN estiver colocado: seriam duas fontes de 5 V em conflito.
-- **Fios dos motores:** se um lado girar ao contrário, troque os dois fios do motor desse lado (ou IN1 por IN2, IN3 por IN4).
-- **Rodas no ar** nos primeiros testes, para o carro não sair andando.
-- **Joystick solto ao ligar a placa**, por causa da calibração do centro.
-- **Verifique os parafusos dos bornes** da L298N: fio solto ou mal preso é comum e foi a causa do problema que tivemos na montagem.
+- **Jumpers TXD/RXD do LaunchPad.** Devem ser removidos nas duas placas enquanto o HC-05 estiver ligado a P1.1 e P1.2. Caso permaneçam, o conversor USB-serial da placa compete com o módulo pelos mesmos pinos. A gravação do programa não é afetada.
+- **Referência de terra.** O GND deve ser comum a MSP430, L298N, HC-05 e bateria.
+- **Tensão da bateria.** A L298N apresenta queda interna de aproximadamente 1,5 a 2 V, e o regulador de 5 V (jumper 5V-EN) requer tipicamente cerca de 7 V na entrada. Células Ni-MH fornecem 1,2 V cada: quatro células (4,8 V) são insuficientes; oito células (9,6 V) atendem. Baterias descarregadas podem impedir a movimentação mesmo com o sistema correto.
+- **Fontes de 5 V.** Com o jumper 5V-EN instalado, não conectar simultaneamente o pino +5V da L298N e a alimentação USB do LaunchPad.
+- **Fiação dos motores.** Se um lado girar em sentido contrário, inverter os dois fios dos motores desse lado (ou permutar IN1/IN2 e IN3/IN4).
+- **Bornes de parafuso.** Verificar o aperto: conexões soltas são causa frequente de falha de acionamento.
+- **Inicialização do joystick.** Energizar a placa com o joystick em repouso, em razão da calibração do centro.
+- **Ensaios iniciais.** Realizar com as rodas suspensas.
 
 ---
 
-## 7. Testes e troubleshooting
+## 9. Verificação e validação
 
-Isole o problema por camadas, de trás para frente.
+### 9.1 Procedimento de ensaio
 
-### 7.1 Ordem sugerida de testes
+Recomenda-se verificar o sistema por camadas, das mais internas para as mais externas:
 
-1. **Chassi sozinho (sem joystick e sem Bluetooth).** No `main` do chassi, antes do `while(1)`, force `rx_on = 1; rx_y = 200; rx_x = 128;` e, dentro do `while(1)`, `timeout = 0;`. As quatro rodas devem arrancar suavemente para frente. **Remova essas linhas depois do teste**: se `timeout = 0` ficar no código, o failsafe fica desativado.
-2. **Fio direto.** Ligue o P1.2 do joystick no P1.1 do chassi (mais o GND comum), sem os HC-05. Funcionando, o código dos dois lados está certo.
-3. **Com Bluetooth.** Só depois de a etapa 2 funcionar, coloque os módulos pareados no meio. Se falhar aqui, o problema está nos módulos (pareamento ou baud rate).
-4. **Failsafe.** Desligue o joystick: o chassi deve parar em cerca de 300 ms.
+1. **Chassi isolado.** Forçar `rx_on = 1; rx_y = 200; rx_x = 128;` antes do `while(1)` e `timeout = 0;` dentro do laço, para simular o comando. As quatro rodas devem arrancar de forma suave para frente. Essas linhas devem ser removidas após o ensaio; a permanência de `timeout = 0` desativa o *failsafe*.
+2. **Enlace por fio.** Ligar P1.2 do joystick a P1.1 do chassi (com GND comum), sem os módulos Bluetooth. O funcionamento nessa etapa valida o código dos dois lados e o protocolo.
+3. **Enlace Bluetooth.** Inserir os módulos pareados. Falhas nesta etapa, uma vez validada a anterior, indicam problema de pareamento ou de taxa de transmissão dos módulos.
+4. **Failsafe.** Desligar o joystick e verificar a parada do chassi em aproximadamente 300 ms.
 
-### 7.2 Diagnóstico pelo LED (opcional, só no chassi)
+### 9.2 Diagnóstico por LED (ferramenta opcional)
 
-Para ver se os pacotes estão chegando, o LED vermelho do chassi (P1.0) pode ser usado como indicador. Não faz parte dos requisitos: é uma ferramenta de depuração.
+Uma função de depuração opcional no chassi utiliza o LED P1.0 para indicar o estágio de recepção. Não integra os requisitos da atividade.
 
-| LED | Significado |
+| Indicação do LED | Interpretação |
 |---|---|
 | Apagado | Nenhum byte chega ao P1.1 (fiação, pareamento, joystick desligado) |
-| Pisca rápido | Bytes chegam, mas nenhum pacote passa no checksum (baud rate diferente, ruído) |
-| Pisca lento | Pacotes válidos chegam, mas `rx_on = 0` (botão do joystick não foi apertado) |
-| Aceso fixo | Comunicação OK e sistema ligado |
+| Piscando rápido | Chegam bytes, mas nenhum pacote passa no checksum (taxa de transmissão divergente, ruído) |
+| Piscando lento | Pacotes válidos com `rx_on = 0` (botão do joystick não acionado) |
+| Aceso | Pacotes válidos e sistema ligado |
 
-### 7.3 Sintomas e causas prováveis
+### 9.3 Sintomas e causas prováveis
 
 | Sintoma | Causa provável |
 |---|---|
-| Carro não anda, joystick liga | O botão não foi apertado (o sistema começa desligado), fiação TX/RX, GND comum, bateria fraca |
-| Anda a toda velocidade, sem controle | Jumpers de ENA/ENB ainda colocados |
-| Anda e depois para sozinho | Queda de tensão reiniciando o LaunchPad, ou perda de pacotes (failsafe) |
-| Anda só para um lado | Fio de motor ou de IN invertido, ou um eixo do joystick sem sinal |
-| Frente e ré trocadas | Inverter os fios dos dois motores, ou IN1↔IN2 e IN3↔IN4 |
-| Curva para o lado errado | Trocar `acel + dir` e `acel - dir` entre si no chassi |
-| Responde com atraso | É a média móvel (~160 ms); para mais resposta, reduza o 8 |
-| Carro "anda sozinho" parado | Joystick ligado inclinado (calibração errada): aperte RESET com ele solto |
-| Terminal serial mostra lixo | Baud rate diferente de 9600 |
+| Veículo não se move, joystick ativo | Botão não acionado (o sistema inicia desligado); fiação TX/RX; ausência de GND comum; bateria insuficiente |
+| Movimento sempre a velocidade máxima | Jumpers de ENA/ENB instalados |
+| Veículo para após breve movimento | Queda de tensão reinicializando o LaunchPad, ou perda de pacotes (*failsafe*) |
+| Movimento em um único lado | Fio de motor ou de IN invertido; eixo do joystick sem sinal |
+| Frente e ré invertidas | Inverter a fiação dos dois motores, ou IN1↔IN2 e IN3↔IN4 |
+| Curva em sentido oposto ao esperado | Permutar `acel + dir` e `acel − dir` no chassi |
+| Resposta com atraso perceptível | Efeito da média móvel (~160 ms); reduzir a janela para maior rapidez |
+| Movimento espontâneo em repouso | Joystick energizado deslocado (calibração incorreta); reiniciar com joystick em repouso |
+| Caracteres ilegíveis em terminal serial | Taxa de transmissão diferente de 9600 baud |
 
 ---
 
-## 8. Pontos de atenção
+## 10. Limitações e possíveis melhorias
 
-Itens que valem ser conhecidos pela equipe e que não impedem o funcionamento:
+1. **Clock do ADC10.** O ADC10CLK está em 250 kHz (SMCLK/4), abaixo da faixa de 450 kHz a 6,3 MHz especificada para o conversor. O funcionamento é satisfatório na prática, porém a adoção de `ADC10DIV0` (divisão por 2, 500 kHz) enquadraria o sistema na especificação. O tempo de amostragem continuaria adequado: 8 ciclos a 500 kHz correspondem a 16 µs, contra o mínimo de ~2,47 µs.
+2. **Conversões não aproveitadas.** O modo de sequência converte também A3, A2, A1 e A0, que são descartados. O efeito é apenas de uso desnecessário do conversor.
+3. **Configuração do ACLK.** A instrução `BCSCTL3 = LFXT1S1` no joystick não tem efeito funcional, pois o ACLK não é utilizado.
+4. **Ruído audível do PWM.** A frequência de ~3,9 kHz pode produzir zumbido nos motores; a alternativa está descrita na seção 4.5.
+5. **Calibração única.** O ponto central é medido apenas na inicialização.
+6. **Detecção de erros.** O XOR não detecta todos os padrões de erro (seção 6.4). Para maior robustez, poderia ser empregada soma com módulo 256 ou CRC, com acréscimo de custo computacional.
+7. **Pareamento.** A associação master/slave dos módulos HC-05 é realizada por comandos AT, externamente ao código do MSP430.
 
-1. **Clock do ADC10 abaixo da faixa recomendada.** O ADC10CLK está em 250 kHz (SMCLK / 4), e o datasheet recomenda de 450 kHz a 6,3 MHz (o slide do professor também mostra essa faixa). Funciona na prática, mas o mais seguro é usar só `ADC10DIV0` (divide por 2, ADC10CLK = 500 kHz). O tempo de amostragem continua folgado: 8 ciclos a 500 kHz = 16 µs, contra o mínimo de ~2,47 µs.
-2. **Conversões extras.** O ADC converte A3, A2, A1 e A0 sem necessidade, por causa do modo sequência (que desce até A0). Não prejudica, só gasta conversões.
-3. **`BCSCTL3 = LFXT1S1` no joystick** não tem efeito prático, porque o ACLK não é usado.
-4. **PWM audível.** Com `TA1CCR0 = 255` e SMCLK de 1 MHz, o PWM é de ~3,9 kHz. Se os motores "chiarem", veja a alternativa na seção 3.5.
-5. **Calibração só no início.** O centro do joystick é medido uma vez, ao ligar. Se for ligado inclinado, é preciso apertar RESET com ele solto.
-6. **Checksum simples (XOR).** Detecta a maioria dos erros do Bluetooth, mas não todos (ver seção 5.3). É suficiente para este projeto.
-7. **Código não cobre pareamento.** A configuração master/slave dos HC-05 é feita por comandos AT na bancada, fora do código do MSP430.
+---
+
+## 11. Referências
+
+- Texas Instruments. *MSP430x2xx Family User's Guide* (SLAU144) — capítulos sobre ADC10, Timer_A, USCI (modo UART) e sistema de clock básico.
+- Texas Instruments. *MSP430G2x53, MSP430G2x13 Mixed Signal Microcontroller Datasheet* (SLAS735).
+- Material didático da disciplina de Sistemas Microcontrolados (UTFPR): *ADC10* e *Comunicação Serial SPI, I²C e UART — Interface USCI*.
+- Documentação dos módulos HC-05 (comandos AT) e da ponte H L298N, conforme folhas de dados dos fabricantes dos módulos utilizados.
